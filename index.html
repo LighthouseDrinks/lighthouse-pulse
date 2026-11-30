@@ -57345,55 +57345,92 @@ window.saveAdjModal = async function() {
         var v = el ? (el.value || '') : '';
         return v || (contRows[idx] && contRows[idx].ownerBeforeId) || null;
       }
-      // Target volume the leftover occupies after the optional dilution: at
-      // bottling strength the alcohol (LPA) is unchanged but the volume expands,
-      // so it may not fit one vessel. At original strength it stays the same.
-      function getLeftoverTargetVol(idx) {
-        var row = contRows[idx];
-        var rem = getRemaining(idx);
-        if (getLeftoverStrength(idx) === 'bottling' && bottlingAbv > 0 && row.abv > bottlingAbv) {
-          var lpa = rem * (row.abv / 100);
-          return lpa / (bottlingAbv / 100);
-        }
-        return rem;
+      // ABV a share occupies. Bottling expands volume; alcohol (LPA) does not change.
+      // When the source is already at or below bottling strength this is a no-op,
+      // so a job closed with one strength behaves exactly as before.
+      function leftoverAbvFor(srcAbv, strength) {
+        if (strength === 'bottling' && bottlingAbv > 0 && srcAbv > bottlingAbv) return bottlingAbv;
+        return srcAbv;
       }
-      function getLeftoverTargetAbv(idx) {
-        var row = contRows[idx];
-        return (getLeftoverStrength(idx) === 'bottling' && bottlingAbv > 0 && row.abv > bottlingAbv)
-          ? bottlingAbv : row.abv;
-      }
-      // Read the ADDED vessel rows (everything other than the source). Each
-      // references a destination vessel via select, with explicit litres + cbw.
+      // Read the ADDED vessel rows (everything other than the source). Litres are
+      // the physical volume in that vessel at the row's own strength. The strength
+      // defaults to the source radio, so a row left untouched matches the old
+      // single-strength split.
       function getLeftoverAddedRows(idx) {
         var wrap = document.getElementById('lq-lo-alloc-' + idx);
         if (!wrap) return [];
+        var srcStrength = getLeftoverStrength(idx);
         var out = [];
         wrap.querySelectorAll('[data-lo-row="added"]').forEach(function(rowEl) {
           var s     = rowEl.querySelector('.lq-lo-vessel');
           var litEl = rowEl.querySelector('.lq-lo-litres');
           var cbwEl = rowEl.querySelector('.lq-lo-cbw');
+          var stEl  = rowEl.querySelector('.lq-lo-strength');
           out.push({
             vesselId: s ? (s.value || '') : '',
             isSource: false,
             litres:   litEl ? Math.max(0, parseFloat(litEl.value) || 0) : 0,
             cbw:      cbwEl ? (cbwEl.value || '').trim() : '',
+            strength: stEl ? (stEl.value || srcStrength) : srcStrength,
             nvIdx:    rowEl.dataset.nvIdx || ''
           });
         });
         return out;
       }
-      // Full allocation = added rows + the SOURCE vessel, which automatically
-      // holds whatever is left of the target after the added rows (so the maths
-      // always balances). Source litres can be 0 (everything moved out).
+      // Split the leftover alcohol across the source and any added vessels.
+      // Each share is stored as physical litres at its own ABV. When every share
+      // uses the source radio, source litres = target volume − added litres, which
+      // is the previous behaviour (including the bottling expansion).
+      function resolveLeftover(idx) {
+        var row = contRows[idx];
+        var rem = getRemaining(idx);
+        var srcStrength = getLeftoverStrength(idx);
+        var srcAbv = leftoverAbvFor(row.abv, srcStrength);
+        var added = getLeftoverAddedRows(idx);
+        var loLpa = rem * (row.abv / 100);
+        var addedLpa = 0;
+        var water = 0;
+        added.forEach(function(r) {
+          r.abv = leftoverAbvFor(row.abv, r.strength);
+          r.lpa = r.litres * (r.abv / 100);
+          addedLpa += r.lpa;
+          if (r.abv + 0.05 < row.abv && row.abv > 0) {
+            water += Math.max(0, r.litres - (r.lpa / (row.abv / 100)));
+          }
+        });
+        var srcLpa = loLpa - addedLpa;
+        var srcLit = srcAbv > 0 ? srcLpa / (srcAbv / 100) : 0;
+        srcLit = Math.round(srcLit * 1e4) / 1e4;
+        if (srcAbv + 0.05 < row.abv && row.abv > 0 && srcLit > 0) {
+          water += Math.max(0, srcLit - (srcLpa / (row.abv / 100)));
+        }
+        var mixed = added.some(function(r){ return r.litres > 0.05 && r.strength !== srcStrength; });
+        var uniformTarget = (srcStrength === 'bottling' && bottlingAbv > 0 && row.abv > bottlingAbv && bottlingAbv > 0)
+          ? loLpa / (bottlingAbv / 100)
+          : rem;
+        return {
+          rem: rem, srcStrength: srcStrength, srcAbv: srcAbv, srcLit: srcLit, srcLpa: srcLpa,
+          loLpa: loLpa, added: added, addedLpa: addedLpa, water: water, mixed: mixed,
+          targetVol: uniformTarget
+        };
+      }
+      function getLeftoverTargetVol(idx) {
+        return resolveLeftover(idx).targetVol;
+      }
+      function getLeftoverTargetAbv(idx) {
+        return resolveLeftover(idx).srcAbv;
+      }
+      // Full allocation = added rows + the SOURCE vessel, which keeps whatever
+      // alcohol the added rows did not take. Source litres can be 0.
       function getLeftoverAllocations(idx) {
-        var target = getLeftoverTargetVol(idx);
-        var added  = getLeftoverAddedRows(idx);
-        var addedSum = added.reduce(function(s, r){ return s + r.litres; }, 0);
+        var resolved = resolveLeftover(idx);
         var srcCbwEl = document.getElementById('lq-lo-srccbw-' + idx);
-        var srcLit = Math.round((target - addedSum) * 1e4) / 1e4;
-        var src = { vesselId: contRows[idx].id, isSource: true, litres: srcLit,
-                    cbw: srcCbwEl ? (srcCbwEl.value || '').trim() : '' };
-        return [src].concat(added);
+        var src = {
+          vesselId: contRows[idx].id, isSource: true, litres: resolved.srcLit,
+          cbw: srcCbwEl ? (srcCbwEl.value || '').trim() : '',
+          strength: resolved.srcStrength, abv: resolved.srcAbv
+        };
+        return [src].concat(resolved.added);
       }
       // Free capacity (litres) a vessel can still receive. The source vessel is
       // being emptied of its leftover first, so its whole capacity is available.
@@ -57442,16 +57479,17 @@ window.saveAdjModal = async function() {
         var varianceUsed = Math.abs(variance) > 0.05;
         var varianceOk   = !varianceUsed || getVarianceReason().length > 0;
 
-        // Leftover handling: refresh the per-container allocation rows (target
-        // volume, source remainder, capacity validation) and total any extra
-        // water needed if leftover is brought to bottling strength
-        // (water = leftover × (effAbv/bottlingAbv − 1)). Capacity is enforced so
-        // a diluted leftover that no longer fits one vessel must be split.
+        // Leftover handling: refresh the per-container allocation rows and total
+        // any water needed to bring a share up to bottling strength. Water is only
+        // the expansion on shares that are diluted (water = physical litres − cask
+        // equivalent). When every share uses one strength this equals the old
+        // leftover × (effAbv/bottlingAbv − 1). Capacity is enforced per vessel.
         var leftoverConvWater = 0;
         var leftoverOkAll = true;
         var leftoverMsg = '';
         contRows.forEach(function(row, idx) {
-          var rem = getRemaining(idx);
+          var resolved = resolveLeftover(idx);
+          var rem = resolved.rem;
           var loLit = document.getElementById('lq-leftover-litres-' + idx);
           if (loLit) loLit.textContent = rem.toFixed(1);
 
@@ -57462,23 +57500,31 @@ window.saveAdjModal = async function() {
           if (_loBody)  _loBody.style.display  = _loBlank ? 'none' : '';
           if (_loEmpty) _loEmpty.style.display = _loBlank ? '' : 'none';
 
-          var strength  = getLeftoverStrength(idx);
-          var toBottle  = strength === 'bottling' && bottlingAbv > 0 && row.abv > bottlingAbv;
-          var targetAbv = toBottle ? bottlingAbv : row.abv;
-          var targetVol = getLeftoverTargetVol(idx);
-          if (toBottle && rem > 0.05) leftoverConvWater += rem * (row.abv / bottlingAbv - 1);
+          if (rem > 0.05) leftoverConvWater += resolved.water;
 
           var tgtEl = document.getElementById('lq-lo-target-' + idx);
-          if (tgtEl) tgtEl.textContent = targetVol.toFixed(1);
           var tgtAbvEl = document.getElementById('lq-lo-targetabv-' + idx);
-          if (tgtAbvEl) tgtAbvEl.textContent = targetAbv.toFixed(1);
+          var hintEl = document.getElementById('lq-lo-mixhint-' + idx);
+          if (resolved.mixed) {
+            if (tgtEl) tgtEl.textContent = rem.toFixed(1);
+            if (tgtAbvEl) tgtAbvEl.textContent = row.abv.toFixed(1);
+            if (hintEl) {
+              hintEl.style.display = '';
+              hintEl.textContent = 'Split strengths. ' + resolved.loLpa.toFixed(2) + ' LPA to place. '
+                + Math.max(0, resolved.srcLit).toFixed(1) + ' L stays in ' + row.reference + ' @ ' + resolved.srcAbv.toFixed(1) + '%.';
+            }
+          } else {
+            if (tgtEl) tgtEl.textContent = resolved.targetVol.toFixed(1);
+            if (tgtAbvEl) tgtAbvEl.textContent = resolved.srcAbv.toFixed(1);
+            if (hintEl) hintEl.style.display = 'none';
+          }
 
-          // Added vessel rows + the source remainder (source = target − added).
-          var added    = getLeftoverAddedRows(idx);
-          var addedSum = added.reduce(function(s, r){ return s + r.litres; }, 0);
-          var srcLit   = Math.round((targetVol - addedSum) * 1e4) / 1e4;
+          var added = resolved.added;
+          var srcLit = resolved.srcLit;
           var srcLitEl = document.getElementById('lq-lo-srclit-' + idx);
           if (srcLitEl) srcLitEl.textContent = srcLit.toFixed(1);
+          var srcAbvEl = document.getElementById('lq-lo-srcabv-' + idx);
+          if (srcAbvEl) srcAbvEl.textContent = '@ ' + resolved.srcAbv.toFixed(1) + '%';
 
           // Validate this container's allocation.
           var rowOk = true, rowMsg = '';
@@ -57502,14 +57548,22 @@ window.saveAdjModal = async function() {
             var free = vesselFreeCapacity(r.vesselId, false);
             if (r.litres > free + 0.5) { rowOk = false; rowMsg = 'allocation exceeds a vessel\u2019s free capacity'; }
           });
-          if (srcLit < -0.5) { rowOk = false; rowMsg = 'allocated more than the target volume'; }
+          if (srcLit < -0.5) { rowOk = false; rowMsg = resolved.mixed ? 'allocated more alcohol than the leftover' : 'allocated more than the target volume'; }
           var srcFree = vesselFreeCapacity(row.id, true);
           if (srcLit > srcFree + 0.5) { rowOk = false; rowMsg = esc(row.reference) + ' over capacity by ' + (srcLit - srcFree).toFixed(0) + ' L — add another vessel'; }
 
           var sumEl = document.getElementById('lq-lo-sum-' + idx);
           if (sumEl) {
+            var movedBits = added.filter(function(r){ return r.litres > 0.05; }).map(function(r){
+              return r.litres.toFixed(1) + ' L @ ' + r.abv.toFixed(1) + '%';
+            });
+            var sumTxt = 'Allocated: ' + Math.max(0, srcLit).toFixed(1) + ' L in ' + esc(row.reference) + ' @ ' + resolved.srcAbv.toFixed(1) + '%';
+            if (movedBits.length) sumTxt += ' + ' + movedBits.join(' + ');
+            sumTxt += resolved.mixed
+              ? ' · ' + resolved.loLpa.toFixed(2) + ' LPA'
+              : ' = ' + resolved.targetVol.toFixed(1) + ' L';
             sumEl.innerHTML = rowOk
-              ? 'Allocated: ' + Math.max(0, srcLit).toFixed(1) + ' L in ' + esc(row.reference) + (addedSum > 0 ? ' + ' + addedSum.toFixed(1) + ' L moved' : '') + ' = ' + targetVol.toFixed(1) + ' L'
+              ? sumTxt
               : '<span style="color:var(--red);font-weight:700;">&#9888; ' + rowMsg + '</span>';
             sumEl.style.color = rowOk ? 'var(--muted)' : 'var(--red)';
           }
@@ -57764,7 +57818,7 @@ window.saveAdjModal = async function() {
       };
       var leftoverHtml = '<div style="margin-top:10px;padding:14px 16px;background:rgba(255,255,255,0.02);border:1px solid var(--navy-border);border-radius:5px;">'
         + '<div style="font-size:10px;letter-spacing:0.1em;text-transform:uppercase;color:var(--muted);margin-bottom:6px;">Leftover Handling</div>'
-        + '<div style="font-size:10px;color:var(--muted);margin-bottom:10px;line-height:1.4;">What happens to the liquid left in each container after the run. Default: kept in the same container at its original strength (preserves age &amp; value). Bringing leftover to bottling strength adds water and grows the volume &mdash; if it no longer fits the source vessel, add another vessel and the source keeps the remainder.</div>'
+        + '<div style="font-size:10px;color:var(--muted);margin-bottom:10px;line-height:1.4;">What happens to the liquid left in each container after the run. Default: kept in the same container at its original strength (preserves age &amp; value). Bringing leftover to bottling strength adds water and grows the volume &mdash; if it no longer fits the source vessel, add another vessel and the source keeps the remainder. An added vessel can be a different strength from what stays in the source: its litres are the volume in that vessel, and the alcohol comes out of this leftover.</div>'
         + contRows.map(function(row, idx) {
             var clientBadge = '';
             // Surface what's in the vessel here so the operator doesn't have to
@@ -57809,7 +57863,7 @@ window.saveAdjModal = async function() {
             // Source row: holds the remainder of the target volume automatically.
             var srcRow = '<div data-lo-row="source" style="display:grid;grid-template-columns:1fr 120px 1fr;gap:10px;align-items:center;padding:6px 0;border-bottom:1px solid var(--navy-border);">'
               + '<div style="font-size:11px;color:var(--white);">Stay in <strong>' + esc(row.reference) + '</strong><div style="font-size:9px;color:var(--muted);">' + srcCapTxt + '</div></div>'
-              + '<div style="text-align:right;font-size:12px;font-weight:700;color:var(--gold-light);"><span id="lq-lo-srclit-' + idx + '">' + fifoRemaining[idx].toFixed(1) + '</span> L</div>'
+              + '<div style="text-align:right;font-size:12px;font-weight:700;color:var(--gold-light);"><span id="lq-lo-srclit-' + idx + '">' + fifoRemaining[idx].toFixed(1) + '</span> L <span id="lq-lo-srcabv-' + idx + '" style="font-weight:600;color:var(--muted);">@ ' + row.abv.toFixed(1) + '%</span></div>'
               + '<input type="text" id="lq-lo-srccbw-' + idx + '" placeholder="CBW rotation (optional)" style="' + _selStyle + '">'
               + '</div>';
             // No leftover means nothing to reassign or place — hide the interactive
@@ -57826,6 +57880,7 @@ window.saveAdjModal = async function() {
               + ownerSel
               + strengthRadios
               + '<div style="font-size:11px;color:var(--muted);margin-bottom:6px;">Target volume to place: <strong style="color:var(--white);"><span id="lq-lo-target-' + idx + '">' + fifoRemaining[idx].toFixed(1) + '</span> L</strong> @ <span id="lq-lo-targetabv-' + idx + '">' + row.abv.toFixed(1) + '</span>%</div>'
+              + '<div id="lq-lo-mixhint-' + idx + '" style="display:none;font-size:10px;color:var(--gold-light);margin:-2px 0 6px;line-height:1.4;"></div>'
               + '<div id="lq-lo-alloc-' + idx + '" data-lo-idx="' + idx + '">' + srcRow + '</div>'
               + '<div id="lq-lo-sum-' + idx + '" style="font-size:10px;color:var(--muted);margin-top:6px;"></div>'
               + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">'
@@ -57959,10 +58014,20 @@ window.saveAdjModal = async function() {
         var rowEl = document.createElement('div');
         rowEl.setAttribute('data-lo-row', 'added');
         rowEl.dataset.nvIdx = String(_lqNvSeq++);
-        rowEl.style.cssText = 'display:grid;grid-template-columns:1fr 120px 1fr 28px;gap:10px;align-items:center;padding:6px 0;border-bottom:1px solid var(--navy-border);';
+        var srcRow = contRows[idx];
+        var canSplitStrength = srcRow && bottlingAbv > 0 && srcRow.abv > bottlingAbv + 0.5;
+        var srcStrength = getLeftoverStrength(idx);
+        var strengthSel = canSplitStrength
+          ? '<select class="lq-lo-strength" onchange="window._lqUpdateBalance()" style="' + window._lqSelStyle + '">'
+              + '<option value="original"' + (srcStrength !== 'bottling' ? ' selected' : '') + '>Keep ' + srcRow.abv.toFixed(1) + '%</option>'
+              + '<option value="bottling"' + (srcStrength === 'bottling' ? ' selected' : '') + '>Bottling ' + bottlingAbv.toFixed(1) + '%</option>'
+            + '</select>'
+          : '';
+        rowEl.style.cssText = 'display:grid;grid-template-columns:' + (canSplitStrength ? 'minmax(0,1.4fr) 88px 118px minmax(0,1fr) 28px' : '1fr 120px 1fr 28px') + ';gap:10px;align-items:center;padding:6px 0;border-bottom:1px solid var(--navy-border);';
         rowEl.innerHTML =
             '<select class="lq-lo-vessel" onchange="window._lqLoVesselChange(this)" style="' + window._lqSelStyle + '">' + window._lqDestOpts(srcId) + '</select>'
-          + '<input type="number" class="lq-lo-litres" min="0" step="0.1" value="0" oninput="window._lqUpdateBalance()" style="' + window._lqSelStyle + 'text-align:right;">'
+          + '<input type="number" class="lq-lo-litres" min="0" step="0.1" value="0" oninput="window._lqUpdateBalance()" title="Litres in this vessel at the strength beside it" style="' + window._lqSelStyle + 'text-align:right;">'
+          + strengthSel
           + '<input type="text" class="lq-lo-cbw" placeholder="CBW (optional)" style="' + window._lqSelStyle + '">'
           + '<button type="button" title="Remove vessel" onclick="window._lqLoRemoveRow(this)" style="background:transparent;border:1px solid rgba(220,53,69,0.4);color:var(--red);font-size:12px;border-radius:3px;cursor:pointer;height:30px;">&#10005;</button>';
         wrap.appendChild(rowEl);
@@ -57979,6 +58044,10 @@ window.saveAdjModal = async function() {
         var rows = wrap.querySelectorAll('[data-lo-row="added"]');
         if (!rows.length) {
           window.toast && window.toast('Add a vessel first, then auto-fill.', 'info');
+          return;
+        }
+        if (resolveLeftover(idx).mixed) {
+          window.toast && window.toast('Vessels are at different strengths — enter each vessel\u2019s litres. Auto-fill only runs when they share one strength.', 'info');
           return;
         }
         var remaining = getLeftoverTargetVol(idx);
@@ -58384,10 +58453,19 @@ window.saveAdjModal = async function() {
         loCand.litres = w.newLitres;
         loCand.lpa = w.newLitres * (parseFloat(loCand.abv || loCand.origAbv || 0) / 100);
         if (loCand.litres <= 0.05) continue;
-        if (loCand.strength !== 'bottling') {
-          var allocSum = (loCand.allocations || []).reduce(function(s, a){ return s + (parseFloat(a.litres) || 0); }, 0);
-          if (allocSum > loCand.litres + 0.5) continue;
-        }
+        // Alcohol check, not litres: a bottling share is physically larger than
+        // the cask litres it came from. One shared strength still sums to the
+        // same alcohol as the old litre check.
+        var allocLpa = (loCand.allocations || []).reduce(function(s, a){
+          var base = parseFloat(loCand.abv || loCand.origAbv || 0);
+          var st = a.strength || loCand.strength;
+          var abv = parseFloat(a.abv || 0);
+          if (!(abv > 0)) abv = (st === 'bottling' && parseFloat(plan.bottlingAbv || 0) > 0 && base > parseFloat(plan.bottlingAbv || 0))
+            ? parseFloat(plan.bottlingAbv || 0) : base;
+          return s + (parseFloat(a.litres) || 0) * (abv / 100);
+        }, 0);
+        var loLpaCap = parseFloat(loCand.lpa || 0);
+        if (loLpaCap > 0 && allocLpa > loLpaCap + 0.5) continue;
         leftoverActions.push(loCand);
         continue;
       }
@@ -58398,6 +58476,16 @@ window.saveAdjModal = async function() {
         var loNow = parseFloat((loLive && loLive[0] && loLive[0].current_litres) || 0);
         if (Math.abs(loNow - (loCand.modalBefore != null ? loCand.modalBefore : loCand.litres)) > 0.5) continue;
         if (loCand.litres <= 0.05) continue;
+        var allocLpa2 = (loCand.allocations || []).reduce(function(s, a){
+          var base = parseFloat(loCand.abv || loCand.origAbv || 0);
+          var st = a.strength || loCand.strength;
+          var abv = parseFloat(a.abv || 0);
+          if (!(abv > 0)) abv = (st === 'bottling' && parseFloat(plan.bottlingAbv || 0) > 0 && base > parseFloat(plan.bottlingAbv || 0))
+            ? parseFloat(plan.bottlingAbv || 0) : base;
+          return s + (parseFloat(a.litres) || 0) * (abv / 100);
+        }, 0);
+        var loLpaCap2 = parseFloat(loCand.lpa || 0);
+        if (loLpaCap2 > 0 && allocLpa2 > loLpaCap2 + 0.5) continue;
         leftoverActions.push(loCand);
       } catch (_loBind) { /* drop leftover rather than move more than we wrote */ }
     }
@@ -58538,36 +58626,50 @@ window.saveAdjModal = async function() {
     return { ok: failures.length === 0, failures: failures };
   }
 
-  // Apply one leftover reconciliation action at job close (Phase 3 — capacity-
-  // aware). The leftover (optionally brought to bottling strength, which expands
-  // the volume) is distributed across an allocation: the SOURCE vessel keeps its
-  // share and the remainder is split into one or more added vessels. Alcohol
-  // (LPA) is invariant to any added dilution water, so the per-vessel LPA is just
-  // its litres × target ABV, and the parts sum back to the original leftover LPA.
+  // Apply one leftover reconciliation action at job close. The source keeps its
+  // share at the source strength. Each added vessel is written at its own strength,
+  // so one share can stay at cask strength while another is bottled. Alcohol (LPA)
+  // is invariant to dilution water: each share's LPA is its litres × its ABV, and
+  // the parts sum back to the leftover LPA. One shared strength reproduces the
+  // previous single-target split.
   async function _applyLeftoverAction(lo, jobId, egid, pById, pByName, bottlingAbv) {
     var srcId  = lo.containerId;
     var loLpa  = parseFloat(lo.lpa || 0);
     var loLit  = parseFloat(lo.litres || 0);
     var loAbv  = parseFloat(lo.abv || lo.origAbv || 0);
-    var toBott = lo.strength === 'bottling' && bottlingAbv > 0 && loAbv > bottlingAbv;
-    var targetAbv = parseFloat(lo.targetAbv || 0) || (toBott ? bottlingAbv : loAbv);
+    function shareAbv(a) {
+      var explicit = parseFloat(a && a.abv || 0);
+      if (explicit > 0) return explicit;
+      var st = (a && a.strength) || lo.strength;
+      if (st === 'bottling' && bottlingAbv > 0 && loAbv > bottlingAbv) return bottlingAbv;
+      return loAbv;
+    }
 
     var allocs = (lo.allocations || []).map(function(a){
-      return { vesselId: a.vesselId, isSource: !!a.isSource,
-               litres: Math.max(0, parseFloat(a.litres || 0)), cbw: a.cbw || '' };
+      var abv = shareAbv(a);
+      var litres = Math.max(0, parseFloat(a.litres || 0));
+      return { vesselId: a.vesselId, isSource: !!a.isSource, litres: litres, cbw: a.cbw || '',
+               strength: a.strength || lo.strength, abv: abv,
+               lpa: Math.round(litres * (abv / 100) * 1e4) / 1e4 };
     });
-    var srcAlloc   = allocs.filter(function(a){ return a.isSource; })[0] || { vesselId: srcId, isSource: true, litres: 0, cbw: '' };
+    var srcAlloc   = allocs.filter(function(a){ return a.isSource; })[0] || { vesselId: srcId, isSource: true, litres: 0, cbw: '', abv: loAbv, lpa: 0, strength: lo.strength };
     var addedAll   = allocs.filter(function(a){ return !a.isSource && a.vesselId && a.litres > 0.05; });
     var movedLit   = addedAll.reduce(function(s, a){ return s + a.litres; }, 0);
     var movedOut   = movedLit > 0.05;
+    var allocLpaSum = allocs.reduce(function(s, a){ return s + (a.isSource || a.litres > 0.05 ? a.lpa : 0); }, 0);
+    if (loLpa > 0 && Math.abs(allocLpaSum - loLpa) > 0.5) {
+      throw new Error('leftover alcohol does not balance (' + allocLpaSum.toFixed(2) + ' vs ' + loLpa.toFixed(2) + ' LPA)');
+    }
 
-    // ── Source vessel: keeps its allocated share at the target strength. ──
+    // ── Source vessel: keeps its allocated share at its own strength. ──
+    var srcAbv = srcAlloc.abv;
     var srcLit = Math.max(0, Math.round(srcAlloc.litres * 1e4) / 1e4);
-    var srcLpa = Math.round(srcLit * (targetAbv / 100) * 1e4) / 1e4;
+    var srcLpa = Math.round(srcLit * (srcAbv / 100) * 1e4) / 1e4;
+    var srcToBott = srcAbv + 0.05 < loAbv;
     var srcUpd = {
       current_litres: srcLit,
       current_lpa:    srcLpa,
-      abv:            Math.round(targetAbv * 100) / 100,
+      abv:            Math.round(srcAbv * 100) / 100,
       status:         srcLit <= 0 ? 'empty' : 'partially_full'
     };
     if (srcAlloc.cbw && srcLit > 0) srcUpd.cbw_rotation = srcAlloc.cbw;
@@ -58582,23 +58684,31 @@ window.saveAdjModal = async function() {
     }
     await window.db.update('liquid_containers', '?id=eq.' + srcId, srcUpd);
 
-    var dilNote = toBott ? (loAbv.toFixed(1) + '% → ' + targetAbv.toFixed(1) + '%, +' + Math.max(0, (loLpa / (targetAbv / 100)) - loLit).toFixed(1) + 'L water') : 'at ' + targetAbv.toFixed(1) + '%';
-    var srcNote = (toBott ? 'Leftover brought to bottling strength' : 'Leftover reconciled')
+    var srcWater = (srcToBott && loAbv > 0) ? Math.max(0, srcLit - (srcLpa / (loAbv / 100))) : 0;
+    var dilNote = srcToBott
+      ? (loAbv.toFixed(1) + '% → ' + srcAbv.toFixed(1) + '%, +' + srcWater.toFixed(1) + 'L water')
+      : 'at ' + srcAbv.toFixed(1) + '%';
+    var addedDiluted = addedAll.some(function(a){ return a.abv + 0.05 < loAbv; });
+    var srcNote = (srcToBott ? 'Leftover brought to bottling strength' : 'Leftover reconciled')
       + ' (' + dilNote + ')'
-      + (movedOut ? '; ' + movedLit.toFixed(1) + 'L moved out across ' + addedAll.length + ' vessel(s)' : '; kept in ' + lo.reference)
+      + (movedOut
+          ? '; ' + movedLit.toFixed(1) + 'L moved out across ' + addedAll.length + ' vessel(s)'
+            + (addedDiluted && !srcToBott ? ' (a moved share was brought to bottling strength)' : '')
+          : '; kept in ' + lo.reference)
       + ' (job ' + jobId + ')';
     await window._writeBlendHistory({
       container_id: srcId, container_ref: lo.reference,
       event_type: movedOut ? 'transfer_from' : 'dilution', job_id: jobId, event_group_id: egid,
       litres_before: loLit, litres_after: srcLit, lpa_before: loLpa, lpa_after: srcLpa,
-      abv_before: loAbv, abv_after: targetAbv,
+      abv_before: loAbv, abv_after: srcAbv,
       notes: srcNote, performed_by_id: pById, performed_by_name: pByName
     });
 
     // ── Added vessels: receive their share, blending with any existing liquid. ──
     for (var i = 0; i < addedAll.length; i++) {
       var a = addedAll[i];
-      var aLpa = Math.round(a.litres * (targetAbv / 100) * 1e4) / 1e4;
+      var aLpa = a.lpa;
+      var aToBott = a.abv + 0.05 < loAbv;
       var dRows = [];
       try { dRows = await supaGet('liquid_containers?id=eq.' + a.vesselId + '&select=id,reference,current_litres,current_lpa,abv,fill_date,type,liquid_owner_client_id'); } catch(e) {}
       var d    = (dRows && dRows[0]) || {};
@@ -58606,7 +58716,7 @@ window.saveAdjModal = async function() {
       var dLpa = parseFloat(d.current_lpa || 0);
       var newDLit = Math.round((dLit + a.litres) * 1e4) / 1e4;
       var newDLpa = Math.round((dLpa + aLpa) * 1e4) / 1e4;
-      var newDAbv = newDLit > 0 ? (newDLpa / newDLit * 100) : targetAbv;
+      var newDAbv = newDLit > 0 ? (newDLpa / newDLit * 100) : a.abv;
       var destUpd = {
         current_litres: newDLit,
         current_lpa:    newDLpa,
@@ -58627,7 +58737,8 @@ window.saveAdjModal = async function() {
       await window.db.update('liquid_containers', '?id=eq.' + a.vesselId, destUpd);
 
       var moveNote = a.litres.toFixed(1) + 'L leftover moved from ' + lo.reference + ' to ' + (d.reference || a.vesselId)
-        + (toBott ? ' (diluted to bottling ' + targetAbv.toFixed(1) + '%)' : ' (at ' + targetAbv.toFixed(1) + '%)')
+        + (aToBott ? ' (diluted to bottling ' + a.abv.toFixed(1) + '%)' : ' (at ' + a.abv.toFixed(1) + '%)')
+        + (aToBott !== srcToBott ? ' [split-strength]' : '')
         + (a.cbw ? ' · CBW ' + a.cbw : '') + ' (job ' + jobId + ')';
       // NOTE: the source-side outflow for this move is already captured by the single
       // summary `transfer_from`/`dilution` row written above (loLit -> srcLit, loLpa ->
@@ -68806,14 +68917,45 @@ window.saveAdjModal = async function() {
         owner: ownerOf(c) || '—', strength: 'original', kind: 'unused'
       });
     });
+    // A moved share is labelled from its own ABV. The single leftover_strength
+    // column is the source share, so a bottling IBC beside a cask tanker must
+    // not inherit the tanker's label.
+    function _movedStrength(abv) {
+      if (abv == null || !bottlingAbv) return lso.leftover_strength || '—';
+      if (Math.abs(abv - bottlingAbv) <= 0.6) return 'bottling';
+      return 'original';
+    }
+    var movedIds = {};
     if (lso.leftover_container_id && !drawnIds[lso.leftover_container_id] && !linked.some(function(l){ return l.id === lso.leftover_container_id; })) {
       var lc2 = cMap[lso.leftover_container_id] || {};
+      movedIds[lso.leftover_container_id] = 1;
       leftover.push({
         ref: lc2.reference || lso.leftover_container_id, location: lc2.location || '—',
         litres: _n(lc2.current_litres), abv: _n(lc2.abv), lpa: _n(lc2.current_lpa),
-        owner: ownerOf(lc2) || '—', strength: lso.leftover_strength || '—', kind: 'moved'
+        owner: ownerOf(lc2) || '—', strength: _movedStrength(_n(lc2.abv)), kind: 'moved'
       });
     }
+    // Other destinations (the summary column only stores the largest share).
+    // Litres are the amount moved on this job, from the transfer history.
+    hist.forEach(function(h){
+      if (!h || h.event_type !== 'transfer_to' || !h.container_id || movedIds[h.container_id]) return;
+      if (drawnIds[h.container_id]) return;
+      // Only shares placed at a different strength from the source. A same-strength
+      // split is already represented by leftover_container_id when it is the largest share.
+      if (String(h.notes || '').indexOf('[split-strength]') < 0) return;
+      movedIds[h.container_id] = 1;
+      var lc3 = cMap[h.container_id] || {};
+      var mvLit = _n(h.litres_changed);
+      var mvAbv = _n(h.abv_after);
+      if (mvAbv == null) mvAbv = _n(lc3.abv);
+      var mvLpa = (mvLit != null && mvAbv != null) ? Math.round(mvLit * mvAbv / 100 * 100) / 100 : _n(lc3.current_lpa);
+      leftover.push({
+        ref: lc3.reference || h.container_ref || h.container_id, location: lc3.location || '—',
+        litres: mvLit != null ? Math.round(mvLit * 100) / 100 : _n(lc3.current_litres),
+        abv: mvAbv, lpa: mvLpa,
+        owner: ownerOf(lc3) || '—', strength: _movedStrength(mvAbv), kind: 'moved'
+      });
+    });
     var computedLeftover = leftover.filter(function(x){ return x.kind === 'remainder'; })
                                    .reduce(function(s,x){ return s + (x.litres || 0); }, 0);
 
